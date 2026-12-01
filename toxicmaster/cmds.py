@@ -253,7 +253,7 @@ def run(loglevel):
 async def toxicinit(server):
     """ Initialize services. """
 
-    from toxicmaster import settings
+    from toxicmaster import events, settings
     # importing here to avoid circular imports
     from toxicmaster.build import BuildSet
     from toxicmaster.consumers import RepositoryMessageConsumer
@@ -266,6 +266,9 @@ async def toxicinit(server):
     create_scheduler()
 
     await common_setup(settings)
+
+    await events.declare()
+    events.publisher.start()
 
     log('[init] Boostrap for everyone', level='debug')
     await Repository.bootstrap_all()

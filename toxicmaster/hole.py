@@ -27,7 +27,6 @@ from asyncio import ensure_future
 import inspect
 import signal
 import ssl
-import sys
 import traceback
 from bson.objectid import ObjectId
 from mongoengine.errors import NotUniqueError
@@ -38,18 +37,14 @@ from toxiccore.utils import (LoggerMixin, datetime2string,
 from . import settings
 from .build import BuildSet, Builder, Build, BuildStep
 from .consumers import RepositoryMessageConsumer
+from .events import EventsSubscription, repo_routing_key
 from .exceptions import (UIFunctionNotFound,
                          OwnerDoesNotExist, NotEnoughPerms)
 from .repository import Repository
 from .waterfall import Waterfall
 
 from .slave import Slave
-from .signals import (step_started, step_finished,
-                      build_started, build_finished,
-                      build_added, build_cancelled,
-                      step_output_arrived,
-                      buildset_started, buildset_finished,
-                      buildset_added, build_preparing)
+from .signals import step_output_arrived
 from .users import User, Organization, ResetUserPasswordToken
 
 
@@ -934,48 +929,18 @@ class UIStreamHandler(LoggerMixin):
     def __init__(self, protocol):
         self.protocol = protocol
         self.body = self.protocol.data.get('body') or {}
+        self.event_types = set()
+        self.events_subscription = None
+        self._events_task = None
 
         def connection_lost_cb(exc):  # pragma no cover
             self._disconnectfromsignals()
 
         self.protocol.connection_lost_cb = connection_lost_cb
 
-    async def step_started(self, sender, **kw):
-        await self.send_info('step_started', sender=sender, **kw)
-
-    async def step_finished(self, sender, **kw):
-        await self.send_info('step_finished', sender=sender, **kw)
-
-    async def build_preparing(self, sender, **kw):
-        await self.send_info('build_preparing', sender=sender, **kw)
-
-    async def build_started(self, sender, **kw):
-        await self.send_info('build_started', sender=sender, **kw)
-
-    async def build_finished(self, sender, **kw):
-        await self.send_info('build_finished', sender=sender, **kw)
-
-    async def build_added(self, sender, **kw):
-        await self.send_info('build_added', sender=sender, **kw)
-
-    async def build_cancelled(self, sender, **kw):
-        self.log('Got build-cancelled signal', level='debug')
-        await self.send_info('build_cancelled', sender=sender, **kw)
-
-    async def buildset_started(self, sender, **kw):
-        self.log('Sending info to buildset_started', level='debug')
-        await self.send_buildset_info('buildset_started', kw['buildset'])
-
-    async def buildset_finished(self, sender, **kw):
-        self.log('Sending info to buildset_finished', level='debug')
-        await self.send_buildset_info('buildset_finished', kw['buildset'])
-
-    async def buildset_added(self, sender, **kw):
-        self.log('Sending info to buildset_added', level='debug')
-        await self.send_buildset_info('buildset_added', kw['buildset'])
-
     async def _connect2signals(self, event_types):
 
+        event_types = list(event_types)
         is_repo_added = 'repo_added' in event_types
         is_repo_status_changed = 'repo_status_changed' in event_types
         if is_repo_added or is_repo_status_changed:
@@ -987,18 +952,46 @@ class UIStreamHandler(LoggerMixin):
                 except ValueError:
                     pass
 
+        self.event_types = set(event_types)
+
         repos = await Repository.list_for_user(self.protocol.user)
+        routing_keys = []
         async for repo in repos:  # pragma no branch stupid coverage
             self._connect_repo(repo, event_types)
+            routing_keys.append(repo_routing_key(repo.id))
+
+        self.events_subscription = EventsSubscription(routing_keys)
+        await self.events_subscription.start()
+        self._events_task = ensure_future(self._consume_events())
 
     def _connect_repo(self, repo, event_types):
-        hole = sys.modules[__name__]
+        """Connects the signals of one repository that stay in this
+        process. The rest comes from the events exchange."""
 
-        for event in event_types:
-            self.log('connecting to {}'.format(event), level='debug')
-            signal = getattr(hole, event)
-            meth = getattr(self, event)
-            signal.connect(meth, sender=str(repo.id))
+        if 'step_output_arrived' not in event_types:
+            return
+
+        self.log('connecting to step_output_arrived', level='debug')
+        step_output_arrived.connect(self.step_output_arrived,
+                                    sender=str(repo.id))
+
+    async def _consume_events(self):
+        await self.events_subscription.consume(self._handle_event)
+
+    async def _handle_event(self, body):
+        """Sends an event to the client if it asked for that type.
+
+        The queue receives every event of the repository, the filter is
+        here."""
+
+        if body.get('event_type') not in self.event_types:
+            return
+        try:
+            await self.send_response(code=0, body=body)
+        except Exception as e:
+            msg = 'Error sending {}: {}'.format(body.get('event_type'),
+                                                str(e))
+            self.log(msg, level='error')
 
     async def _handle_ui_notifications(self):
         async with await ui_notifications.consume(routing_key=str(
@@ -1032,7 +1025,7 @@ class UIStreamHandler(LoggerMixin):
             return
 
         ensure_future(self.send_repo_added_info(msg))
-        self._connect_repo(repo, ['buildset_started', 'buildset_finished'])
+        await self.events_subscription.bind(repo_routing_key(repo.id))
 
     def _disconnectfromsignals(self):
         self.log('Disconnecting from signals', level='debug')
@@ -1041,53 +1034,16 @@ class UIStreamHandler(LoggerMixin):
             {'msg_type': 'stop_consumption'}, routing_key=str(
                 self.protocol.user.id)))
         step_output_arrived.disconnect(self.step_output_arrived)
-        step_started.disconnect(self.step_started)
-        step_finished.disconnect(self.step_finished)
-        build_started.disconnect(self.build_started)
-        build_finished.disconnect(self.build_finished)
-        build_added.disconnect(self.build_added)
-        build_cancelled.disconnect(self.build_cancelled)
-        buildset_started.disconnect(self.buildset_started)
-        buildset_finished.disconnect(self.buildset_finished)
-        buildset_added.disconnect(self.buildset_added)
-        build_preparing.disconnect(self.build_preparing)
+        if self._events_task:
+            self._events_task.cancel()
+            self._events_task = None
+        if self.events_subscription:
+            ensure_future(self.events_subscription.close())
 
     async def handle(self):
         event_types = self.body['event_types']
         await self._connect2signals(event_types)
         await self.protocol.send_response(code=0, body={'stream': 'ok'})
-
-    async def send_buildset_info(self, event_type, buildset):
-        buildset_dict = buildset.to_dict(builds=True)
-        buildset_dict['event_type'] = event_type
-        ensure_future(self.send_response(code=0, body=buildset_dict))
-
-    async def send_info(self, info_type, sender, build=None, step=None):
-        repo = await Repository.objects.get(id=sender)
-        slave = await build.slave
-
-        build_dict = build.to_dict()
-        slave = slave.to_dict(id_as_str=True) if slave else {}
-        repo = await repo.to_dict()
-        buildset = await build.get_buildset()
-
-        build_dict['slave'] = slave
-        build_dict['repository'] = repo
-        build_dict['buildset'] = buildset.to_dict()
-
-        if step:
-            step = step.to_dict()
-            step['build'] = build_dict
-            info = step
-        else:
-            info = build_dict
-
-        final_info = {'event_type': info_type}
-        final_info.update(info)
-
-        f = ensure_future(self.send_response(code=0, body=final_info))
-
-        return f
 
     async def send_repo_status_info(self, message):
         """Sends a message about a repository's new status
