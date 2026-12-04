@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from aioamqp.exceptions import AmqpClosedConnection
 from asyncamqp.exceptions import ConsumerTimeout
+
 from toxicmaster import build, events, repository, slave
 from toxicmaster.users import User
 from tests import async_test
@@ -37,6 +38,13 @@ class RoutingKeyTest(TestCase):
     def test_event_routing_key(self):
         key = events.event_routing_key('some-id', 'build_started')
         self.assertEqual(key, 'repo.some-id.build_started')
+
+    def test_step_output_routing_key(self):
+        key = events.step_output_routing_key('some-id')
+        self.assertEqual(key, 'repo.some-id.step_output_info')
+
+    def test_user_routing_key(self):
+        self.assertEqual(events.user_routing_key('some-id'), 'user.some-id.#')
 
 
 @patch.object(build.BuildSet, 'notify', AsyncMock(
@@ -139,14 +147,13 @@ class EventsPublisherTest(TestCase):
     async def test_publish_in_order(self):
         published = []
 
-        async def publish(body, routing_key):
+        async def publish(body, routing_key, exchange=None):
             published.append((body['event_type'], routing_key))
 
         self.publisher.publish = publish
         self.publisher.expand = AsyncMock(
             side_effect=lambda event_type, sender, kw: {
                 'event_type': event_type})
-        events.subscriptions.add(self.publisher)
         task = asyncio.ensure_future(self.publisher._publish())
         try:
             self.publisher._make_receiver('build_started')('some-id')
@@ -154,20 +161,83 @@ class EventsPublisherTest(TestCase):
             await asyncio.sleep(0.1)
         finally:
             task.cancel()
-            events.subscriptions.discard(self.publisher)
 
         self.assertEqual([p[0] for p in published],
                          ['build_started', 'step_finished'])
         self.assertEqual(published[0][1], 'repo.some-id.build_started')
 
     @async_test
-    async def test_no_subscriptions_no_expand(self):
-        self.publisher.expand = AsyncMock()
+    async def test_publish_step_output(self):
+        published = []
+
+        async def publish(body, routing_key, exchange=None):
+            published.append((body, routing_key, exchange))
+
+        self.publisher.publish = publish
         task = asyncio.ensure_future(self.publisher._publish())
-        self.publisher._make_receiver('build_started')('some-id')
-        await asyncio.sleep(0.1)
-        task.cancel()
-        self.assertFalse(self.publisher.expand.called)
+        try:
+            self.publisher._make_receiver(
+                'step_output_arrived')('some-id',
+                                       step_info={'uuid': '1',
+                                                  'output': 'bla'})
+            await asyncio.sleep(0.1)
+        finally:
+            task.cancel()
+
+        body, routing_key, exchange = published[0]
+        self.assertEqual(body['event_type'], 'step_output_info')
+        self.assertEqual(body['uuid'], '1')
+        self.assertEqual(routing_key, 'repo.some-id.step_output_info')
+        self.assertEqual(exchange, events.step_output_exchange)
+
+    @async_test
+    async def test_publish_user_event(self):
+        self.publisher.publish = AsyncMock()
+
+        await self.publisher.publish_user_event('some-id', 'repo_added',
+                                                {'id': 'repo-id'})
+
+        body, routing_key = self.publisher.publish.call_args[0]
+        self.assertEqual(body, {'id': 'repo-id', 'event_type': 'repo_added'})
+        self.assertEqual(routing_key, 'user.some-id.#')
+
+    @async_test
+    async def test_publish_error_does_not_stop_the_task(self):
+        self.publisher.expand = AsyncMock(
+            side_effect=[ValueError('boom'),
+                         {'event_type': 'step_finished'}])
+        self.publisher.publish = AsyncMock()
+        self.publisher.log = Mock()
+        task = asyncio.ensure_future(self.publisher._publish())
+        try:
+            self.publisher._make_receiver('build_started')('some-id')
+            self.publisher._make_receiver('step_finished')('some-id')
+            await asyncio.sleep(0.1)
+        finally:
+            task.cancel()
+
+        self.assertTrue(self.publisher.log.called)
+        self.assertTrue(self.publisher.publish.called)
+
+    @async_test
+    async def test_publish_reconnects(self):
+        self.publisher._send = AsyncMock(
+            side_effect=[AmqpClosedConnection(), None])
+        with patch.object(events.conn, 'reconnect', AsyncMock()) as reconn:
+            await self.publisher.publish({'event_type': 'build_started'},
+                                         'repo.1.build_started')
+
+        self.assertTrue(reconn.called)
+        self.assertEqual(self.publisher._send.call_count, 2)
+
+    @async_test
+    async def test_get_channel_reuses_the_open_one(self):
+        channel = Mock()
+        channel.is_open = True
+        self.publisher.channel = channel
+
+        got = await self.publisher._get_channel()
+        self.assertEqual(got, channel)
 
     @async_test
     async def test_start_connects_the_signals(self):
@@ -187,163 +257,118 @@ class EventsPublisherTest(TestCase):
         try:
             task = self.publisher._task
             self.publisher.start()
-            self.assertIs(self.publisher._task, task)
+            self.assertEqual(self.publisher._task, task)
         finally:
             self.publisher.stop()
 
     def test_stop_without_start(self):
-        with patch.object(events.SIGNALS['build_started'],
-                          'disconnect') as disconnect:
-            self.publisher.stop()
-        self.assertFalse(disconnect.called)
-
-    @async_test
-    async def test_publish_logs_errors_and_keeps_going(self):
-        self.publisher.expand = AsyncMock(side_effect=Exception('some error'))
-        self.publisher.log = Mock()
-        events.subscriptions.add(self.publisher)
-        task = asyncio.ensure_future(self.publisher._publish())
-        try:
-            self.publisher._make_receiver('build_started')('some-id')
-            await asyncio.sleep(0.1)
-        finally:
-            task.cancel()
-            events.subscriptions.discard(self.publisher)
-
-        self.assertTrue(self.publisher.log.called)
-        error_msg = self.publisher.log.call_args[0][0]
-        self.assertIn('some error', error_msg)
-
-    @async_test
-    async def test_publish_reconnects(self):
-        self.publisher._send = AsyncMock(
-            side_effect=[AmqpClosedConnection(), None])
-        with patch.object(events.conn, 'reconnect', AsyncMock()), \
-             patch.object(events.events_exchange, 'declare', AsyncMock()):
-            await self.publisher.publish({'event_type': 'x'}, 'repo.1.x')
-
-        self.assertEqual(self.publisher._send.call_count, 2)
-        self.assertIsNone(self.publisher.channel)
+        publisher = events.EventsPublisher()
+        publisher.stop()
+        self.assertIsNone(publisher._task)
 
 
-class EventsSubscriptionTest(TestCase):
+@patch.object(build.BuildSet, 'notify', AsyncMock(
+    spec=build.BuildSet.notify))
+@patch.object(repository.Repository, 'schedule', Mock())
+@patch.object(repository.Repository, '_notify_repo_creation', AsyncMock())
+class DeclareStreamTest(TestCase):
 
     @async_test
     async def setUp(self):
         super().setUp()
         await events.declare()
-
-    def _get_subscription(self):
-        sub = events.EventsSubscription([events.repo_routing_key('some-id')])
-        sub.channel = Mock(is_open=True)
-        sub.consumer = AsyncMock()
-        return sub
+        self.publisher = events.EventsPublisher()
+        self.queues = []
 
     @async_test
-    async def test_consume(self):
-        sub = await events.EventsSubscription(
-            [events.repo_routing_key('some-id')]).start()
-        try:
-            self.assertIn(sub, events.subscriptions)
-            publisher = events.EventsPublisher()
-            await publisher.publish(
-                {'event_type': 'build_started'},
-                events.event_routing_key('some-id', 'build_started'))
+    async def tearDown(self):
+        for exchange, queue_name in self.queues:
+            await exchange.queue_delete(queue_name)
 
-            msg = await sub.fetch()
+    async def _consumer(self, exchange, queue_name):
+        consumer = await exchange.consume_queue(queue_name, timeout=100)
+        self.queues.append((exchange, queue_name))
+        return consumer
+
+    async def _fetch(self, consumer):
+        return await consumer.fetch_message(cancel_on_timeout=False)
+
+    @async_test
+    async def test_declare_stream_gets_the_repo_events(self):
+        stream = await events.declare_stream('user-1', ['repo-1'],
+                                             with_output=False)
+        self.assertEqual(stream['exchange'], 'toxicbuild.events')
+        self.assertTrue(stream['queue'].startswith('ui-events-user-1-'))
+        self.assertIsNone(stream['output_queue'])
+
+        consumer = await self._consumer(events.events_exchange,
+                                        stream['queue'])
+        async with consumer:
+            await self.publisher.publish(
+                {'event_type': 'build_started'},
+                events.event_routing_key('repo-1', 'build_started'))
+            msg = await self._fetch(consumer)
             await msg.acknowledge()
             self.assertEqual(msg.body['event_type'], 'build_started')
 
-            await sub.bind(events.repo_routing_key('other-id'))
-            self.assertIn(events.repo_routing_key('other-id'),
-                          sub.routing_keys)
-            await publisher.publish(
-                {'event_type': 'step_started'},
-                events.event_routing_key('other-id', 'step_started'))
+    @async_test
+    async def test_declare_stream_does_not_get_other_repos(self):
+        stream = await events.declare_stream('user-2', ['repo-1'])
+        consumer = await self._consumer(events.events_exchange,
+                                        stream['queue'])
+        async with consumer:
+            await self.publisher.publish(
+                {'event_type': 'build_started'},
+                events.event_routing_key('repo-2', 'build_started'))
+            with self.assertRaises(ConsumerTimeout):
+                await self._fetch(consumer)
 
-            msg = await sub.fetch()
+    @async_test
+    async def test_declare_stream_gets_the_user_events(self):
+        stream = await events.declare_stream('user-3', ['repo-1'])
+        consumer = await self._consumer(events.events_exchange,
+                                        stream['queue'])
+        async with consumer:
+            await self.publisher.publish_user_event('user-3', 'repo_added',
+                                                    {'id': 'repo-1'})
+            msg = await self._fetch(consumer)
             await msg.acknowledge()
-            self.assertEqual(msg.body['event_type'], 'step_started')
-        finally:
-            await sub.close()
-        self.assertNotIn(sub, events.subscriptions)
+            self.assertEqual(msg.body['event_type'], 'repo_added')
 
     @async_test
-    async def test_bind_already_bound_key(self):
-        sub = self._get_subscription()
-        sub._bind = AsyncMock()
-        await sub.bind(events.repo_routing_key('some-id'))
-        self.assertFalse(sub._bind.called)
+    async def test_declare_stream_with_output(self):
+        stream = await events.declare_stream('user-4', ['repo-1'],
+                                             with_output=True)
+        self.assertEqual(stream['output_exchange'],
+                         'toxicbuild.step-output')
+        self.assertTrue(stream['output_queue'].startswith('ui-output-user-4-'))
+
+        consumer = await self._consumer(events.step_output_exchange,
+                                        stream['output_queue'])
+        async with consumer:
+            await self.publisher.publish(
+                {'event_type': 'step_output_info', 'uuid': 'some-uuid'},
+                events.step_output_routing_key('repo-1'),
+                exchange=events.step_output_exchange)
+            msg = await self._fetch(consumer)
+            await msg.acknowledge()
+            self.assertEqual(msg.body['uuid'], 'some-uuid')
 
     @async_test
-    async def test_consume_calls_back_and_acks(self):
-        sub = self._get_subscription()
-        msg = AsyncMock()
-        msg.body = {'event_type': 'build_started'}
-        sub.fetch = AsyncMock(side_effect=[msg, RuntimeError('stop')])
-        received = []
+    async def test_declare_declares_both_exchanges(self):
 
-        async def callback(body):
-            received.append(body)
+        class FakeExchange:
+            def __init__(self):
+                self.declared = False
 
-        with self.assertRaises(RuntimeError):
-            await sub.consume(callback)
+            async def declare(self):
+                self.declared = True
 
-        self.assertEqual(received, [{'event_type': 'build_started'}])
-        self.assertTrue(msg.acknowledge.called)
+        fake_events = FakeExchange()
+        fake_output = FakeExchange()
+        with patch.object(events, 'events_exchange', fake_events), \
+             patch.object(events, 'step_output_exchange', fake_output):
+            await events.declare()
 
-    @async_test
-    async def test_fetch_skips_timeouts(self):
-        sub = self._get_subscription()
-        msg = Mock()
-        sub.consumer.fetch_message = AsyncMock(
-            side_effect=[ConsumerTimeout('no message'), msg])
-        self.assertIs(await sub.fetch(), msg)
-
-    @async_test
-    async def test_fetch_resets_closed_connection(self):
-        sub = self._get_subscription()
-        msg = Mock()
-        sub.consumer.fetch_message = AsyncMock(
-            side_effect=[AmqpClosedConnection(), msg])
-        sub.reset = AsyncMock()
-        self.assertIs(await sub.fetch(), msg)
-        self.assertTrue(sub.reset.called)
-
-    @async_test
-    async def test_reset(self):
-        sub = self._get_subscription()
-        sub._open = AsyncMock()
-        with patch.object(events.conn, 'reconnect', AsyncMock()), \
-             patch.object(events.events_exchange, 'declare', AsyncMock()):
-            await sub.reset()
-        self.assertTrue(sub._open.called)
-
-    @async_test
-    async def test_reset_reconnect_error(self):
-        sub = self._get_subscription()
-        sub._open = AsyncMock()
-        sub.log = Mock()
-        with patch.object(events.conn, 'reconnect', AsyncMock(
-                side_effect=Exception('no broker'))), \
-             patch.object(events.events_exchange, 'declare', AsyncMock()):
-            await sub.reset()
-        self.assertTrue(sub.log.called)
-        self.assertTrue(sub._open.called)
-
-    @async_test
-    async def test_close_closed_channel(self):
-        sub = events.EventsSubscription([events.repo_routing_key('some-id')])
-        channel = Mock(is_open=False)
-        sub.channel = channel
-        events.subscriptions.add(sub)
-        await sub.close()
-        self.assertNotIn(sub, events.subscriptions)
-        self.assertFalse(channel.close.called)
-
-    @async_test
-    async def test_close_without_channel(self):
-        sub = events.EventsSubscription([events.repo_routing_key('some-id')])
-        events.subscriptions.add(sub)
-        await sub.close()
-        self.assertNotIn(sub, events.subscriptions)
+        self.assertTrue(fake_events.declared)
+        self.assertTrue(fake_output.declared)

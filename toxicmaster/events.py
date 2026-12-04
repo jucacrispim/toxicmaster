@@ -17,12 +17,13 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with toxicbuild. If not, see <http://www.gnu.org/licenses/>.
 
-"""Sends the build events to the ``toxicbuild.events`` exchange and feeds
-the ui streams from it.
+"""Publishes the build events to the exchanges the ui streams consume.
 
 The ui hole used to expand every event once per open stream. The expansion
-is the same for every stream of a repository, so it happens here, once, and
-the streams forward what they get.
+is the same for every stream of a repository, so it happens here, once.
+
+Step output goes to its own exchange: it arrives in chunks and would make
+the channel per message of ``Exchange.publish`` a bottleneck.
 """
 
 import asyncio
@@ -30,7 +31,6 @@ import json
 from uuid import uuid4
 
 from aioamqp.exceptions import AmqpClosedConnection
-from asyncamqp.exceptions import ConsumerTimeout
 from toxiccommon.exchanges import conn
 from toxiccommon.exchange import Exchange
 from toxiccore.utils import LoggerMixin
@@ -39,9 +39,17 @@ from .repository import Repository
 from .signals import (build_added, build_cancelled, build_finished,
                       build_preparing, build_started, buildset_added,
                       buildset_finished, buildset_started, step_finished,
-                      step_started)
+                      step_output_arrived, step_started)
 
 EVENTS_EXCHANGE_NAME = 'toxicbuild.events'
+STEP_OUTPUT_EXCHANGE_NAME = 'toxicbuild.step-output'
+
+STEP_OUTPUT_SIGNAL = 'step_output_arrived'
+STEP_OUTPUT_EVENT_TYPE = 'step_output_info'
+
+# the webui asks for ``step_output_info`` while the old stream protocol used
+# the signal name. Both mean the same thing.
+STEP_OUTPUT_NAMES = (STEP_OUTPUT_EVENT_TYPE, STEP_OUTPUT_SIGNAL)
 
 
 SIGNALS = {'build_added': build_added,
@@ -53,7 +61,8 @@ SIGNALS = {'build_added': build_added,
            'buildset_finished': buildset_finished,
            'buildset_started': buildset_started,
            'step_finished': step_finished,
-           'step_started': step_started}
+           'step_started': step_started,
+           STEP_OUTPUT_SIGNAL: step_output_arrived}
 
 
 events_exchange = Exchange(EVENTS_EXCHANGE_NAME, connection=conn,
@@ -62,9 +71,15 @@ events_exchange = Exchange(EVENTS_EXCHANGE_NAME, connection=conn,
                            exclusive_consumer_queue=True)
 
 
-subscriptions = set()
-"""The streams listening to the exchange. No subscription means no
-expansion: a master without ui clients does not pay for the queries."""
+step_output_exchange = Exchange(STEP_OUTPUT_EXCHANGE_NAME, connection=conn,
+                                exchange_type='topic',
+                                bind_publisher=False,
+                                exclusive_consumer_queue=True)
+
+
+async def declare():
+    await events_exchange.declare()
+    await step_output_exchange.declare()
 
 
 def repo_routing_key(repo_id):
@@ -79,21 +94,84 @@ def event_routing_key(repo_id, event_type):
     return 'repo.{}.{}'.format(repo_id, event_type)
 
 
-async def declare():
-    await events_exchange.declare()
+def step_output_routing_key(repo_id):
+    """Returns the key used to publish the step output of a repository."""
+
+    return 'repo.{}.{}'.format(repo_id, STEP_OUTPUT_EVENT_TYPE)
+
+
+def user_routing_key(user_id):
+    """Returns the key used to publish the events of one user."""
+
+    return 'user.{}.#'.format(user_id)
+
+
+async def declare_stream(user_id, repo_ids, with_output=True):
+    """Declares the queues of one ui stream and binds them to the
+    repositories the user can read.
+
+    :param user_id: The id of the user that requested the stream.
+    :param repo_ids: The ids of the repositories the stream receives.
+    :param with_output: Should the stream receive the step output?
+
+    The queues are durable and not exclusive: the master declares them and
+    another process consumes them. ``x-expires`` is what cleans up after a
+    closed browser.
+    """
+
+    await declare()
+    args = {'x-expires': 60000, 'x-max-length': 1000,
+            'x-overflow': 'drop-head'}
+
+    queue = 'ui-events-{}-{}'.format(user_id, uuid4())
+    await events_exchange.declare_queue(queue, durable=True, exclusive=False,
+                                        auto_delete=False, arguments=args)
+
+    output_queue = None
+    if with_output:
+        output_queue = 'ui-output-{}-{}'.format(user_id, uuid4())
+        output_args = dict(args)
+        output_args['x-max-length'] = 10000
+        await step_output_exchange.declare_queue(
+            output_queue, durable=True, exclusive=False, auto_delete=False,
+            arguments=output_args)
+
+    channel = await conn.protocol.channel()
+    try:
+        await _bind(channel, events_exchange.name, queue,
+                    user_routing_key(user_id))
+        for repo_id in repo_ids:
+            await _bind(channel, events_exchange.name, queue,
+                        repo_routing_key(repo_id))
+            if output_queue:
+                await _bind(channel, step_output_exchange.name, output_queue,
+                            step_output_routing_key(repo_id))
+    finally:
+        await channel.close()
+
+    return {'exchange': events_exchange.name, 'queue': queue,
+            'output_exchange': step_output_exchange.name,
+            'output_queue': output_queue}
+
+
+async def _bind(channel, exchange_name, queue_name, routing_key):
+    await channel.queue_bind(exchange_name=exchange_name,
+                             queue_name=queue_name,
+                             routing_key=routing_key)
 
 
 class EventsPublisher(LoggerMixin):
 
-    """Publishes the build signals to the events exchange.
+    """Publishes the build signals to the events exchanges.
 
     The receivers run once for the whole process and only append to a
     queue. A single task drains it, so the messages are published in the
     order that the signals fired.
     """
 
-    def __init__(self, exchange=None):
+    def __init__(self, exchange=None, output_exchange=None):
         self.exchange = exchange or events_exchange
+        self.output_exchange = output_exchange or step_output_exchange
         self.queue = asyncio.Queue()
         self.channel = None
         self._task = None
@@ -132,15 +210,23 @@ class EventsPublisher(LoggerMixin):
     async def _publish(self):
         while True:
             event_type, sender, kw = await self.queue.get()
-            if not subscriptions:
-                continue
             try:
-                body = await self.expand(event_type, sender, kw)
-                await self.publish(body, event_routing_key(sender, event_type))
+                if event_type == STEP_OUTPUT_SIGNAL:
+                    await self._publish_step_output(sender, kw['step_info'])
+                else:
+                    body = await self.expand(event_type, sender, kw)
+                    await self.publish(
+                        body, event_routing_key(sender, event_type))
             except Exception as e:
                 msg = 'Error publishing {} of {}: {}'.format(
                     event_type, sender, str(e))
                 self.log(msg, level='error')
+
+    async def _publish_step_output(self, repo_id, step_info):
+        body = dict(step_info)
+        body['event_type'] = STEP_OUTPUT_EVENT_TYPE
+        await self.publish(body, step_output_routing_key(repo_id),
+                           exchange=self.output_exchange)
 
     async def expand(self, event_type, sender, kw):
         """Returns the body of the message for a signal.
@@ -178,23 +264,37 @@ class EventsPublisher(LoggerMixin):
 
         return build_dict
 
-    async def publish(self, body, routing_key):
+    async def publish_user_event(self, user_id, event_type, body):
+        """Publishes an event that belongs to a user, not to a repository.
+
+        :param user_id: The id of the user that receives the event.
+        :param event_type: The type of the event.
+        :param body: The body of the message.
+        """
+
+        body = dict(body)
+        body['event_type'] = event_type
+        await self.publish(body, user_routing_key(user_id))
+
+    async def publish(self, body, routing_key, exchange=None):
         """Publishes one message, reconnecting once if the connection is
         gone."""
 
+        exchange = exchange or self.exchange
         try:
-            await self._send(body, routing_key)
+            await self._send(body, routing_key, exchange)
         except AmqpClosedConnection:
             self.log('Connection lost. Reconnecting', level='warning')
             self.channel = None
             await conn.reconnect()
             await self.exchange.declare()
-            await self._send(body, routing_key)
+            await self.output_exchange.declare()
+            await self._send(body, routing_key, exchange)
 
-    async def _send(self, body, routing_key):
+    async def _send(self, body, routing_key, exchange):
         channel = await self._get_channel()
         await channel.publish(payload=json.dumps(body).encode(),
-                              exchange_name=self.exchange.name,
+                              exchange_name=exchange.name,
                               routing_key=routing_key)
 
     async def _get_channel(self):
@@ -202,96 +302,6 @@ class EventsPublisher(LoggerMixin):
             return self.channel
         self.channel = await conn.protocol.channel()
         return self.channel
-
-
-class EventsSubscription(LoggerMixin):
-
-    """A queue bound to the events of a set of repositories.
-
-    One subscription per stream. The queue is exclusive and auto delete,
-    so it goes away with the connection of its consumer.
-    """
-
-    def __init__(self, routing_keys, exchange=None):
-        """:param routing_keys: The keys to bind the queue to the exchange.
-        :param exchange: The exchange to consume from."""
-
-        self.exchange = exchange or events_exchange
-        self.routing_keys = list(routing_keys)
-        self.queue_name = 'ui-events-{}'.format(uuid4())
-        self.channel = None
-        self.consumer = None
-
-    async def start(self):
-        """Opens the queue and binds it. Returns the subscription."""
-
-        await self._open()
-        subscriptions.add(self)
-        return self
-
-    async def _open(self):
-        channel = await conn.protocol.channel()
-        await channel.queue_declare(self.queue_name, exclusive=True,
-                                    auto_delete=True)
-        for key in self.routing_keys:
-            await self._bind(key, channel)
-        self.channel = channel
-        self.consumer = await channel.basic_consume(
-            queue_name=self.queue_name, no_ack=False, timeout=1000)
-
-    async def _bind(self, routing_key, channel):
-        await channel.queue_bind(queue_name=self.queue_name,
-                                 exchange_name=self.exchange.name,
-                                 routing_key=routing_key)
-
-    async def bind(self, routing_key):
-        """Starts receiving another routing key in this subscription."""
-
-        if routing_key in self.routing_keys:
-            return
-        await self._bind(routing_key, self.channel)
-        self.routing_keys.append(routing_key)
-
-    async def consume(self, callback):
-        """Calls ``callback`` with the body of each message."""
-
-        while True:
-            msg = await self.fetch()
-            try:
-                await callback(msg.body)
-            finally:
-                await msg.acknowledge()
-
-    async def fetch(self):
-        """Returns the next message, reopening the queue if the connection
-        was lost."""
-
-        while True:
-            try:
-                return await self.consumer.fetch_message(
-                    cancel_on_timeout=False)
-            except ConsumerTimeout:
-                continue
-            except AmqpClosedConnection:
-                await self.reset()
-
-    async def reset(self):
-        """Reopens the queue after a lost connection."""
-
-        self.log('Reopening {}'.format(self.queue_name), level='warning')
-        try:
-            await conn.reconnect()
-        except Exception as e:
-            self.log('Error reconnecting: {}'.format(str(e)), level='error')
-        await self.exchange.declare()
-        await self._open()
-
-    async def close(self):
-        subscriptions.discard(self)
-        self.consumer = None
-        if self.channel is not None and self.channel.is_open:
-            await self.channel.close()
-        self.channel = None
 
 
 publisher = EventsPublisher()

@@ -17,7 +17,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with toxicbuild. If not, see <http://www.gnu.org/licenses/>.
 
-from asyncio import ensure_future, gather
+from asyncio import gather
 import re
 from bson.objectid import ObjectId
 from mongoengine import PULL
@@ -34,7 +34,6 @@ from mongomotor.fields import (
 )
 from toxiccommon.exchanges import (
     notifications,
-    ui_notifications,
     scheduler_action,
 )
 from toxiccore import utils, build_config
@@ -750,22 +749,27 @@ class Repository(OwnedDocument, utils.LoggerMixin):
 
     @classmethod
     async def _notify_repo_creation(cls, repo):
+        # imported here because events imports this module
+        from .events import publisher
+
         repo_added_msg = await repo.to_dict()
-        await ui_notifications.publish(repo_added_msg)
-        repo_added_msg['msg_type'] = 'repo_added'
         async for user in await repo.get_allowed_users():  # pragma no branch
-            ensure_future(ui_notifications.publish(
-                repo_added_msg, routing_key=str(user.id)))
+            await publisher.publish_user_event(str(user.id), 'repo_added',
+                                               repo_added_msg)
 
     async def _notify_status_changed(self, status_msg):
+        # imported here because events imports this module
+        from .events import publisher
+
         self.log('Notify status changed {}'.format(status_msg),
                  level='debug')
-        await ui_notifications.publish(status_msg,
-                                       routing_key=str(self.id))
-        status_msg['msg_type'] = 'repo_status_changed'
+        repo_dict = await self.to_dict()
+        repo_dict['status'] = status_msg['new_status']
+        repo_dict['old_status'] = status_msg['old_status']
         async for user in await self.get_allowed_users():  # pragma no branch
-            ensure_future(ui_notifications.publish(
-                status_msg, routing_key=str(user.id)))
+            await publisher.publish_user_event(str(user.id),
+                                               'repo_status_changed',
+                                               repo_dict)
 
     def _get_builder_kw(self, name_or_id):
         kw = {'repository': self}

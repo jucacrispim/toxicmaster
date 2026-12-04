@@ -22,7 +22,7 @@ from unittest import TestCase
 from unittest.mock import Mock, MagicMock, patch, AsyncMock
 from asyncamqp.exceptions import ConsumerTimeout
 from toxiccore import utils
-from toxicmaster import (repository, build, slave, users)
+from toxicmaster import (repository, build, events, slave, users)
 
 from tests import async_test
 from .utils import RepoTestData
@@ -81,7 +81,7 @@ class RepositoryTest(TestCase, RepoTestData):
                 pass
         self.assertTrue(self.GOT_MSG)
 
-    @patch.object(repository, 'ui_notifications', AsyncMock())
+    @patch.object(events.publisher, 'publish_user_event', AsyncMock())
     @patch.object(repository.Repository, 'log', Mock())
     @patch.object(repository.Repository, 'schedule', Mock(
         spec=repository.Repository.schedule))
@@ -95,12 +95,12 @@ class RepositoryTest(TestCase, RepoTestData):
             update_seconds=300, vcs_type='git', slaves=[slave_inst])
 
         self.assertTrue(repo.id)
-        self.assertTrue(repository.ui_notifications.publish.called)
+        self.assertTrue(events.publisher.publish_user_event.called)
         slaves = await repo.slaves
         self.assertEqual(slaves[0], slave_inst)
         self.assertTrue(repository.Repository.schedule.called)
 
-    @patch.object(repository, 'ui_notifications', AsyncMock())
+    @patch.object(events.publisher, 'publish_user_event', AsyncMock())
     @patch.object(repository.Repository, 'log', Mock())
     @patch.object(repository.Repository, 'schedule', Mock(
         spec=repository.Repository.schedule))
@@ -122,7 +122,7 @@ class RepositoryTest(TestCase, RepoTestData):
         self.assertTrue(repository.Repository.schedule.called)
         self.assertEqual(len(repo.branches), 3)
 
-    @patch.object(repository, 'ui_notifications', AsyncMock())
+    @patch.object(events.publisher, 'publish_user_event', AsyncMock())
     @patch.object(repository.Repository, 'log', Mock())
     @patch.object(repository.Repository, 'schedule', Mock(
         spec=repository.Repository.schedule))
@@ -137,7 +137,7 @@ class RepositoryTest(TestCase, RepoTestData):
             schedule_poller=False)
 
         self.assertTrue(repo.id)
-        self.assertTrue(repository.ui_notifications.publish.called)
+        self.assertTrue(events.publisher.publish_user_event.called)
         slaves = await repo.slaves
         self.assertEqual(slaves[0], slave_inst)
         self.assertFalse(repository.Repository.schedule.called)
@@ -162,7 +162,7 @@ class RepositoryTest(TestCase, RepoTestData):
         await repo.save()
         self.assertEqual(repo.full_name, 'huguinho/reponame')
 
-    @patch.object(repository, 'ui_notifications', AsyncMock())
+    @patch.object(events.publisher, 'publish_user_event', AsyncMock())
     @patch.object(repository.scheduler_action, 'publish', AsyncMock())
     @patch.object(repository.Repository, 'log', Mock())
     @async_test
@@ -189,7 +189,7 @@ class RepositoryTest(TestCase, RepoTestData):
             '{}-start-pending'.format(repo.url)))
         self.assertTrue(repository.scheduler_action.publish.called)
 
-    @patch.object(repository, 'ui_notifications', AsyncMock())
+    @patch.object(events.publisher, 'publish_user_event', AsyncMock())
     @patch.object(repository.Repository, 'log', Mock())
     @async_test
     async def test_get(self):
@@ -209,8 +209,8 @@ class RepositoryTest(TestCase, RepoTestData):
     @patch.object(repository, 'get_poller_client', MagicMock())
     @patch.object(repository.BuildManager, 'add_builds', AsyncMock(
         spec=repository.BuildManager.add_builds))
-    @patch.object(repository.ui_notifications, 'publish', AsyncMock(
-        spec=repository.ui_notifications.publish))
+    @patch.object(events.publisher, 'publish_user_event', AsyncMock(
+        spec=events.publisher.publish_user_event))
     @async_test
     async def test_update_code(self):
         repository.get_poller_client.return_value.__aenter__.return_value = \
@@ -230,14 +230,14 @@ class RepositoryTest(TestCase, RepoTestData):
         await repo.save()
         await self.repo.update_code()
         self.assertTrue(repository.BuildManager.add_builds.called)
-        self.assertFalse(repository.ui_notifications.publish.called)
+        self.assertFalse(events.publisher.publish_user_event.called)
         self.assertEqual(self.repo.url, repo.url)
 
     @patch.object(repository, 'get_poller_client', MagicMock())
     @patch.object(repository.BuildManager, 'add_builds', AsyncMock(
         spec=repository.BuildManager.add_builds))
-    @patch.object(repository.ui_notifications, 'publish', AsyncMock(
-        spec=repository.ui_notifications.publish))
+    @patch.object(events.publisher, 'publish_user_event', AsyncMock(
+        spec=events.publisher.publish_user_event))
     @async_test
     async def test_update_code_without_revisions(self):
         repository.get_poller_client.return_value.__aenter__.return_value = \
@@ -248,13 +248,13 @@ class RepositoryTest(TestCase, RepoTestData):
 
         await self.repo.update_code()
         self.assertFalse(repository.BuildManager.add_builds.called)
-        self.assertFalse(repository.ui_notifications.publish.called)
+        self.assertFalse(events.publisher.publish_user_event.called)
 
     @patch.object(repository, 'get_poller_client', MagicMock())
     @patch.object(repository.BuildManager, 'add_builds', AsyncMock(
         spec=repository.BuildManager.add_builds))
-    @patch.object(repository.ui_notifications, 'publish', AsyncMock(
-        spec=repository.ui_notifications.publish))
+    @patch.object(events.publisher, 'publish_user_event', AsyncMock(
+        spec=events.publisher.publish_user_event))
     @async_test
     async def test_update_code_with_clone(self):
         repository.get_poller_client.return_value.__aenter__.return_value = \
@@ -273,7 +273,7 @@ class RepositoryTest(TestCase, RepoTestData):
         await self.repo.reload()
         self.assertEqual(self.repo.clone_status, 'clone-exception')
         self.assertTrue(repository.BuildManager.add_builds.called)
-        self.assertTrue(repository.ui_notifications.publish.called)
+        self.assertTrue(events.publisher.publish_user_event.called)
 
     @async_test
     async def test_bootstrap(self):

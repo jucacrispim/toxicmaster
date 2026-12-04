@@ -24,8 +24,7 @@ from toxicmaster.repository import Repository
 from toxicmaster.slave import Slave
 from toxicmaster.users import User
 from tests import async_test
-from tests.functional import (BaseFunctionalTest, DummyMasterHoleClient,
-                              STREAM_EVENT_TYPES)
+from tests.functional import (BaseFunctionalTest, DummyMasterHoleClient)
 
 
 class DummyUIClient(DummyMasterHoleClient):
@@ -53,31 +52,6 @@ class DummyUIClient(DummyMasterHoleClient):
         body = {'email': 'ze@ze.com'}
         resp = await self.request2server(action, body)
         return resp
-
-    async def get_stream(self):
-
-        action = 'stream'
-        self.write({'action': action,
-                    'body': {'event_types': STREAM_EVENT_TYPES}})
-
-        resp = await self.get_response()
-        while resp:
-            yield resp
-            resp = await self.get_response()
-
-    async def wait_clone(self):
-        await self.write({'action': 'stream', 'token': '123',
-                          'body': {'event_types': STREAM_EVENT_TYPES},
-                          'user_id': str(self.user.id)})
-        while True:
-            r = await self.get_response()
-            body = r['body'] if r else {}
-            try:
-                event = body['event_type']
-                if event == 'repo_status_changed':
-                    break
-            except KeyError:
-                pass
 
     async def enable_plugin(self):
         action = 'repo-enable-plugin'
@@ -234,16 +208,13 @@ class ToxicMasterTest(BaseFunctionalTest):
         with (await get_dummy_client(self.user)) as client:
             response = await client.wait_build_complete()
 
-        self.assertTrue(response['body']['finished'])
+        self.assertTrue(response['finished'])
 
     @async_test
     async def test_11_stream_step_output(self):
 
         with (await get_dummy_client(self.user)) as client:
-            await client.write({
-                'action': 'stream', 'token': '123',
-                'body': {'event_types': STREAM_EVENT_TYPES},
-                'user_id': str(self.user.id)})
+            consumer = await client.start_stream()
 
             with (await get_dummy_client(self.user)) as bclient:
                 await bclient.start_build()
@@ -254,13 +225,14 @@ class ToxicMasterTest(BaseFunctionalTest):
             # the test will fail.
 
             while True:
-                response = await client.get_response()
-                body = response['body'] if response else {}
+                body = await consumer.get_response()
                 if body.get('event_type') == 'step_output_info':
                     steps.append(body)
 
                 if steps:
                     break
+
+            await consumer.close()
 
         self.assertTrue(steps)
 

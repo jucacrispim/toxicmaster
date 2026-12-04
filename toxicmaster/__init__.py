@@ -6,7 +6,7 @@ import asyncio
 from mongomotor import connect
 from toxiccore.conf import Settings
 
-__version__ = '0.12.12'
+__version__ = '0.13.0'
 
 settings = None
 dbconn = None

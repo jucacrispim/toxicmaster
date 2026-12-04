@@ -6,6 +6,8 @@ import sys
 import time
 from unittest import TestCase
 
+from asyncamqp.exceptions import ConsumerTimeout
+from toxiccommon import exchange as tcexchange
 from toxiccore import BaseToxicClient
 from toxiccore.utils import log
 from toxicmaster import create_settings_and_connect
@@ -247,8 +249,56 @@ class BaseFunctionalTest(TestCase):
 
 
 STREAM_EVENT_TYPES = ['build_added', 'build_started', 'build_finished',
-                      'step_started', 'step_finished', 'step_output_arrived',
+                      'step_started', 'step_finished', 'step_output_info',
                       'repo_added', 'buildset_started', 'buildset_finished']
+
+
+class StreamConsumer:
+
+    """Consumes the queues the master answers with on a stream request.
+
+    :param stream_info: The dict the master sends back on ``stream``.
+    """
+
+    def __init__(self, stream_info):
+        self.stream_info = stream_info
+        self.connection = None
+        self.consumers = []
+
+    async def start(self):
+        from toxicmaster import settings
+
+        self.connection = tcexchange.AmqpConnection(
+            **settings.RABBITMQ_CONNECTION)
+        await self.connection.connect()
+        pairs = ((self.stream_info['exchange'], self.stream_info['queue']),
+                 (self.stream_info['output_exchange'],
+                  self.stream_info['output_queue']))
+        for exchange_name, queue_name in pairs:
+            if not queue_name:
+                continue
+            exc = tcexchange.Exchange(exchange_name,
+                                      connection=self.connection,
+                                      exchange_type='topic')
+            consumer = await exc.consume_queue(queue_name, timeout=100)
+            self.consumers.append(consumer)
+        return self
+
+    async def get_response(self):
+        while True:
+            for consumer in self.consumers:
+                try:
+                    msg = await consumer.fetch_message(
+                        cancel_on_timeout=False)
+                except ConsumerTimeout:
+                    continue
+                await msg.acknowledge()
+                return msg.body
+
+    async def close(self):
+        if self.connection:
+            await self.connection.disconnect()
+            self.connection = None
 
 
 class DummyMasterHoleClient(BaseToxicClient):
@@ -291,19 +341,22 @@ class DummyMasterHoleClient(BaseToxicClient):
 
         return resp
 
+    async def start_stream(self, event_types=None):
+        """Asks the master for a stream and consumes its queues."""
+
+        event_types = event_types or STREAM_EVENT_TYPES
+        resp = await self.request2server('stream',
+                                         {'event_types': event_types})
+        consumer = StreamConsumer(resp)
+        return await consumer.start()
+
     async def wait_clone(self):
-        await self.write({'action': 'stream', 'token': '123',
-                          'body': {'event_types': STREAM_EVENT_TYPES},
-                          'user_id': str(self.user.id)})
+        consumer = await self.start_stream()
         while True:
-            r = await self.get_response()
-            body = r['body'] if r else {}
-            try:
-                event = body['event_type']
-                if event == 'repo_status_changed':
-                    break
-            except KeyError:
-                pass
+            body = await consumer.get_response()
+            if body.get('event_type') == 'repo_status_changed':
+                break
+        await consumer.close()
 
     async def start_build(self, builder='builder-1'):
 
@@ -317,16 +370,13 @@ class DummyMasterHoleClient(BaseToxicClient):
         return resp
 
     async def wait_build_complete(self):
-        await self.write({'action': 'stream', 'token': '123',
-                          'body': {'event_types': STREAM_EVENT_TYPES},
-                          'user_id': str(self.user.id)})
+        consumer = await self.start_stream()
 
         # this ugly part here it to wait for the right message
         # If we don't use this we may read the wrong message and
         # the test will fail.
         while True:
-            response = await self.get_response()
-            body = response['body'] if response else {}
+            body = await consumer.get_response()
             if body.get('event_type') == 'build_finished':
                 has_sleep = False
                 for step in body['steps']:
@@ -335,4 +385,5 @@ class DummyMasterHoleClient(BaseToxicClient):
 
                 if not has_sleep:
                     break
-        return response
+        await consumer.close()
+        return body

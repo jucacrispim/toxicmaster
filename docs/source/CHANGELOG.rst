@@ -2,6 +2,28 @@ Changelog
 =========
 
 
+* v0.13.0
+
+  - The ``stream`` action no longer keeps the hole connection open. It
+    answers with the names of the queues to consume and closes. The client
+    consumes them from the broker.
+  - The stream queues carry the events of the repositories the user can
+    read plus the ``repo_added`` and ``repo_status_changed`` events of that
+    user. Permissions are resolved when the stream is requested.
+  - ``step_output_info`` goes to the ``toxicbuild.step-output`` exchange. It
+    arrives in chunks, so it does not share the channel per message of the
+    other events.
+  - The ``repo_added`` and ``repo_status_changed`` events left the
+    ``toxicbuild.ui-notifications`` exchange. A repository created after a
+    stream subscribes is not added to the open queue, the client sees it on
+    the next subscription.
+
+* v0.12.12
+
+  - Serve the ui streams from the ``toxicbuild.events`` exchange. The events
+    are expanded once per event, not once per open stream.
+  - The stream now reopens its queue when the broker connection is lost.
+
 * v0.12.11
 
   - Update mongomotor

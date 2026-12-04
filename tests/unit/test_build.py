@@ -22,7 +22,7 @@ import datetime
 from unittest import TestCase, mock
 from unittest.mock import AsyncMock
 from toxiccore.utils import now
-from toxicmaster import build, repository, slave, users
+from toxicmaster import build, events, repository, slave, users
 from tests import async_test
 
 
@@ -1054,7 +1054,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1081,7 +1081,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.Build, 'notify', mock.AsyncMock(
         spec=build.Build.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build.buildset_added, 'send', mock.Mock(
@@ -1111,7 +1111,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.Build, 'notify', mock.AsyncMock(
         spec=build.Build.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(slave.Slave, 'cancel_build', mock.AsyncMock())
@@ -1134,7 +1134,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1164,7 +1164,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.Build, 'notify', mock.AsyncMock(
         spec=build.Build.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1188,7 +1188,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1214,7 +1214,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build, 'list_builders_from_config',
@@ -1239,7 +1239,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build, 'list_builders_from_config',
@@ -1267,7 +1267,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build, 'list_builders_from_config',
@@ -1289,7 +1289,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build, 'list_builders_from_config',
@@ -1315,7 +1315,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build, 'list_builders_from_config',
@@ -1341,7 +1341,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1358,7 +1358,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1381,7 +1381,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build.BuildSet, 'reload', mock.AsyncMock())
@@ -1401,7 +1401,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1421,7 +1421,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1439,7 +1439,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build.BuildSet, 'reload', mock.AsyncMock())
@@ -1457,7 +1457,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build.BuildSet.objects, 'get', mock.AsyncMock())
@@ -1477,7 +1477,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @mock.patch.object(build, 'now', mock.Mock())
@@ -1498,7 +1498,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1515,7 +1515,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test
@@ -1533,7 +1533,7 @@ class BuildManagerTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.MagicMock(
         spec=build.BuildSet.notify))
     @mock.patch.object(
-        repository.ui_notifications, 'publish', mock.AsyncMock())
+        events.publisher, 'publish_user_event', mock.AsyncMock())
     @mock.patch.object(repository.scheduler_action, 'publish',
                        mock.AsyncMock())
     @async_test

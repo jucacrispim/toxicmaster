@@ -22,11 +22,11 @@ from datetime import datetime
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch, AsyncMock
 from bson import ObjectId
-from toxicmaster import hole, build, repository, slave
+from toxicmaster import hole, build, events, repository, slave
 from tests import async_test
 
 
-@patch.object(repository, 'ui_notifications', AsyncMock())
+@patch.object(events.publisher, 'publish_user_event', AsyncMock())
 class UIHoleTest(TestCase):
 
     def setUp(self):
@@ -201,7 +201,7 @@ class UIHoleTest(TestCase):
         self.assertTrue(hole.HoleHandler.user_authenticate.called)
 
 
-@patch.object(repository, 'ui_notifications', AsyncMock())
+@patch.object(events.publisher, 'publish_user_event', AsyncMock())
 @patch.object(repository.scheduler_action, 'publish', AsyncMock())
 @patch.object(repository.utils, 'log', Mock())
 class HoleHandlerTest(TestCase):
@@ -1335,8 +1335,6 @@ class HoleHandlerTest(TestCase):
             await self.buildset.save()
 
 
-@patch.object(repository, 'ui_notifications', AsyncMock())
-@patch.object(repository.scheduler_action, 'publish', AsyncMock())
 @patch.object(hole.UIStreamHandler, 'log', Mock())
 class UIStreamHandlerTest(TestCase):
 
@@ -1357,306 +1355,86 @@ class UIStreamHandlerTest(TestCase):
         await repository.Repository.drop_collection()
         await hole.User.drop_collection()
 
-    @patch.object(hole.UIStreamHandler, '_connect_repo', MagicMock())
-    @patch.object(hole.Repository, 'get_for_user', AsyncMock(
-        spec=hole.Repository.get_for_user, side_effect=hole.NotEnoughPerms))
-    @async_test
-    async def test_check_repo_added_no_perms(self):
-        self.handler.events_subscription = AsyncMock(
-            spec=hole.EventsSubscription)
-        msg = AsyncMock()
-        msg.body = {'id': 'some-id'}
-        await self.handler.check_repo_added(msg)
-        self.assertFalse(self.handler._connect_repo.called)
-        self.assertFalse(self.handler.events_subscription.bind.called)
-
-    @patch.object(hole.UIStreamHandler, '_connect_repo', MagicMock())
-    @patch.object(hole.Repository, 'get_for_user', AsyncMock(
-        spec=hole.Repository.get_for_user,
-        return_value=Mock(id='some-id')))
-    @async_test
-    async def test_check_repo_added(self):
-        self.handler.events_subscription = AsyncMock(
-            spec=hole.EventsSubscription)
-        msg = AsyncMock()
-        msg.body = {'id': 'some-id'}
-        self.handler.protocol.send_response = AsyncMock()
-        await self.handler.check_repo_added(msg)
-        bind = self.handler.events_subscription.bind
-        self.assertEqual(bind.call_args[0][0], 'repo.some-id.#')
-
-    @patch.object(hole, 'ui_notifications', AsyncMock())
-    @patch.object(hole, 'step_output_arrived', Mock())
-    def test_disconnectfromsignals(self):
-
-        self.handler.events_subscription = AsyncMock(
-            spec=hole.EventsSubscription)
-        self.handler._disconnectfromsignals()
-        self.assertTrue(hole.step_output_arrived.disconnect.called)
-        self.assertTrue(self.handler.events_subscription.close.called)
-        self.assertTrue(hole.ui_notifications.publish.called)
-        kw = hole.ui_notifications.publish.call_args[1]
-        self.assertIn('routing_key', kw)
-
-    @patch.object(hole, 'step_output_arrived', Mock())
-    @async_test
-    async def test_connect2signals(self):
-
-        repo = hole.Repository(url='https://bla.com/git', vcs_type='git',
-                               owner=self.owner, name='my-repo')
-        await repo.save()
-        event_types = ['step_started', 'step_finished', 'build_started',
-                       'build_finished', 'build_cancelled',
-                       'step_output_arrived', 'build_added',
-                       'buildset_started', 'buildset_finished']
-
-        sub = AsyncMock(spec=hole.EventsSubscription)
-        with patch.object(hole, 'EventsSubscription',
-                          Mock(return_value=sub)) as subcls:
-            await self.handler._connect2signals(event_types)
-        self.assertTrue(hole.step_output_arrived.connect.called)
-        self.assertTrue(sub.start.called)
-        keys = subcls.call_args[0][0]
-        self.assertEqual(keys, ['repo.{}.#'.format(repo.id)])
-        self.assertEqual(self.handler.event_types, set(event_types))
-        self.handler._events_task.cancel()
-
-    @patch.object(hole, 'step_output_arrived', Mock())
-    @async_test
-    async def test_connect2signals_without_step_output(self):
-        repo = hole.Repository(url='https://bla.com/git', vcs_type='git',
-                               owner=self.owner, name='my-repo')
-        await repo.save()
-        sub = AsyncMock(spec=hole.EventsSubscription)
-        with patch.object(hole, 'EventsSubscription',
-                          Mock(return_value=sub)):
-            await self.handler._connect2signals(['build_started'])
-        self.assertFalse(hole.step_output_arrived.connect.called)
-        self.assertTrue(sub.start.called)
-        self.handler._events_task.cancel()
-
-    @async_test
-    async def test_connect2signals_repo_added(self):
-        self.handler._handle_ui_notifications = AsyncMock(
-            spec=self.handler._handle_ui_notifications)
-        self.handler.events_subscription = AsyncMock(
-            spec=hole.EventsSubscription)
-
-        event_types = ['repo_added']
-        await self.handler._connect2signals(event_types)
-        self.assertTrue(self.handler._handle_ui_notifications.called)
-        self.handler._events_task.cancel()
-
-    @async_test
-    async def test_handle_event(self):
-        self.handler.event_types = {'build_started'}
-        self.handler.send_response = AsyncMock()
-        await self.handler._handle_event({'event_type': 'build_started'})
-        self.assertTrue(self.handler.send_response.called)
-
-    @async_test
-    async def test_consume_events(self):
-        self.handler.events_subscription = AsyncMock(
-            spec=hole.EventsSubscription)
-        await self.handler._consume_events()
-        consume = self.handler.events_subscription.consume
-        self.assertEqual(consume.call_args[0][0], self.handler._handle_event)
-
-    @async_test
-    async def test_handle_event_send_error(self):
-        self.handler.event_types = {'build_started'}
-        self.handler.send_response = AsyncMock(
-            side_effect=ConnectionResetError)
-        self.handler.log = Mock()
-        await self.handler._handle_event({'event_type': 'build_started'})
-        self.assertTrue(self.handler.log.called)
-
-    @async_test
-    async def test_disconnectfromsignals_before_streaming(self):
-        with patch.object(hole, 'ui_notifications', AsyncMock()), \
-             patch.object(hole, 'step_output_arrived', Mock()):
-            self.handler._disconnectfromsignals()
-            await asyncio.sleep(0)
-        self.assertIsNone(self.handler.events_subscription)
-
-    @async_test
-    async def test_disconnectfromsignals_with_events(self):
-        with patch.object(hole, 'ui_notifications', AsyncMock()), \
-             patch.object(hole, 'step_output_arrived', Mock()):
-            self.handler.events_subscription = AsyncMock(
-                spec=hole.EventsSubscription)
-            self.handler._events_task = asyncio.ensure_future(
-                asyncio.sleep(10))
-            self.handler._disconnectfromsignals()
-            self.assertIsNone(self.handler._events_task)
-            await asyncio.sleep(0)
-            self.assertTrue(
-                self.handler.events_subscription.close.called)
-
-    @async_test
-    async def test_handle_event_not_requested(self):
-        self.handler.event_types = {'build_started'}
-        self.handler.send_response = AsyncMock()
-        await self.handler._handle_event({'event_type': 'step_started'})
-        self.assertFalse(self.handler.send_response.called)
-
-    @patch.object(hole, 'ui_notifications', AsyncMock())
-    @async_test
-    async def test_handle_ui_notifications(self):
-        consumer = hole.ui_notifications.consume.return_value\
-                                                .__aenter__.return_value
-        msg0 = AsyncMock()
-        msg0.body = {'msg_type': 'repo_added'}
-        msg1 = AsyncMock()
-        msg1.body = {'msg_type': 'stop_consumption'}
-        consumer.fetch_message.side_effect = [msg0, msg1]
-        self.handler._handle_ui_message = AsyncMock()
-        await self.handler._handle_ui_notifications()
-        self.assertTrue(self.handler._handle_ui_message.called)
-
-    @async_test
-    async def test_handle_ui_message_repo_added(self):
-        msg = AsyncMock()
-        msg.body = {'msg_type': 'repo_added'}
-        self.handler.check_repo_added = AsyncMock()
-        await self.handler._handle_ui_message(msg)
-        self.assertTrue(self.handler.check_repo_added.called)
-
-    @async_test
-    async def test_handle_ui_message_repo_status_changed(self):
-        msg = AsyncMock()
-        msg.body = {'msg_type': 'repo_status_changed'}
-        self.handler.send_repo_status_info = AsyncMock()
-        await self.handler._handle_ui_message(msg)
-        self.assertTrue(self.handler.send_repo_status_info.called)
-
-    @async_test
-    async def test_handle_ui_message_unknown(self):
-        msg = AsyncMock()
-        msg.body = {'msg_type': 'something'}
-        self.handler.check_repo_added = AsyncMock()
-        self.handler.log = Mock()
-        await self.handler._handle_ui_message(msg)
-        self.assertTrue(self.handler.log.called)
-
     @async_test
     async def test_handle(self):
-        self.handler._connect2signals = AsyncMock(
-            spec=hole.UIStreamHandler._connect2signals)
-        send_response = AsyncMock()
-        self.handler.protocol.send_response = send_response
+        self.handler.body = {'event_types': ['build_started']}
+        self.handler.protocol.send_response = AsyncMock()
+        self.handler.protocol.close_connection = Mock()
+        with patch.object(hole, 'declare_stream',
+                          AsyncMock(return_value={'queue': 'ui-events-1'})):
+            await self.handler.handle()
 
-        await self.handler.handle()
-
-        self.assertTrue(self.handler._connect2signals.called)
-        self.assertTrue(send_response.called)
-
-    @patch.object(repository.Repository, 'schedule', Mock())
-    @patch.object(repository.Repository, '_notify_repo_creation',
-                  AsyncMock())
-    @async_test
-    async def test_send_repo_status_info(self):
-        testslave = await slave.Slave.create(name='name',
-                                             host='localhost',
-                                             port=1234,
-                                             token='123',
-                                             owner=self.owner)
-
-        testrepo = await repository.Repository.create(name='name',
-                                                      url='git@git.nada',
-                                                      owner=self.owner,
-                                                      update_seconds=300,
-                                                      vcs_type='git',
-                                                      slaves=[testslave])
-        self.CODE = None
-        self.BODY = None
-
-        async def sr(code, body):
-            self.CODE = code
-            self.BODY = body
-
-        self.handler.send_response = sr
-        msg = AsyncMock()
-        msg.body = dict(repository_id=str(testrepo.id),
-                        new_status='fail',
-                        old_status='running')
-        await self.handler.send_repo_status_info(msg)
-
-        await asyncio.sleep(0)
-        self.assertEqual(self.BODY['status'], 'fail')
-        self.assertIsInstance(self.BODY['id'], str)
-
-    @patch.object(repository.Repository, 'schedule', Mock())
-    @patch.object(repository.Repository, '_notify_repo_creation',
-                  AsyncMock())
-    @async_test
-    async def test_send_step_output_info(self):
-        testslave = await slave.Slave.create(name='name',
-                                             host='localhost',
-                                             port=1234,
-                                             owner=self.owner,
-                                             token='123')
-
-        testrepo = await repository.Repository.create(name='name',
-                                                      url='git@git.nada',
-                                                      owner=self.owner,
-                                                      update_seconds=300,
-                                                      vcs_type='git',
-                                                      slaves=[testslave])
-
-        self.CODE = None
-        self.BODY = None
-
-        async def sr(code, body):
-            self.CODE = code
-            self.BODY = body
-
-        self.handler.protocol.send_response = sr
-
-        info = {'uuid': 'some-uuid', 'output': 'bla!'}
-        f = self.handler.step_output_arrived(repo=testrepo,
-                                             step_info=info)
-        await f
-
-        self.assertEqual(self.BODY['uuid'], 'some-uuid')
+        self.assertTrue(self.handler.protocol.send_response.called)
+        self.assertTrue(self.handler.protocol.close_connection.called)
 
     @async_test
-    async def test_send_response(self):
-        sr_mock = MagicMock()
+    async def test_handle_sends_the_stream(self):
+        self.handler.body = {'event_types': ['build_started']}
+        self.handler.protocol.send_response = AsyncMock()
+        self.handler.protocol.close_connection = Mock()
+        stream = {'exchange': 'toxicbuild.events', 'queue': 'ui-events-1',
+                  'output_exchange': 'toxicbuild.step-output',
+                  'output_queue': None}
+        with patch.object(hole, 'declare_stream',
+                          AsyncMock(return_value=stream)):
+            await self.handler.handle()
 
-        async def sr(code, body):
-            sr_mock()
-
-        self.handler.protocol.send_response = sr
-        await self.handler.send_response(code=0, body='bla')
-        self.assertTrue(sr_mock.called)
-
-    @async_test
-    async def test_send_response_exception(self):
-
-        async def sr(code, body):
-            raise ConnectionResetError
-
-        self.handler.protocol.send_response = sr
-        self.handler.log = MagicMock()
-        self.handler.protocol._transport.close = MagicMock()
-        self.handler._disconnectfromsignals = MagicMock()
-        await self.handler.send_response(code=0, body='bla')
-        self.assertTrue(self.handler.protocol._transport.close.called)
-        self.assertTrue(self.handler._disconnectfromsignals.called)
+        kw = self.handler.protocol.send_response.call_args[1]
+        self.assertEqual(kw['body'], {'stream': stream})
 
     @async_test
-    async def test_send_response_exception_no_transport(self):
+    async def test_handle_binds_the_repos_of_the_user(self):
+        repo = await repository.Repository.create(
+            name='my-repo', url='git@git.nada', vcs_type='git',
+            owner=self.owner, update_seconds=300)
+        self.handler.body = {'event_types': ['build_started']}
+        self.handler.protocol.send_response = AsyncMock()
+        self.handler.protocol.close_connection = Mock()
 
-        async def sr(code, body):
-            raise ConnectionResetError
+        with patch.object(hole, 'declare_stream',
+                          AsyncMock(return_value={'queue': 'q'})) as declare:
+            await self.handler.handle()
 
-        self.handler.protocol._transport = None
-        self.handler.protocol.send_response = sr
-        self.handler.log = MagicMock()
-        self.handler._disconnectfromsignals = MagicMock()
-        await self.handler.send_response(code=0, body='bla')
-        self.assertTrue(self.handler._disconnectfromsignals.called)
+        args = declare.call_args[0]
+        self.assertEqual(args[0], str(self.owner.id))
+        self.assertEqual(args[1], [str(repo.id)])
+        self.assertFalse(args[2])
+
+    @async_test
+    async def test_handle_without_step_output(self):
+        self.handler.body = {'event_types': ['build_started']}
+        self.handler.protocol.send_response = AsyncMock()
+        self.handler.protocol.close_connection = Mock()
+
+        with patch.object(hole, 'declare_stream',
+                          AsyncMock(return_value={'queue': 'q'})) as declare:
+            await self.handler.handle()
+
+        self.assertFalse(declare.call_args[0][2])
+
+    @async_test
+    async def test_handle_with_step_output(self):
+        self.handler.body = {'event_types': ['step_output_info']}
+        self.handler.protocol.send_response = AsyncMock()
+        self.handler.protocol.close_connection = Mock()
+
+        with patch.object(hole, 'declare_stream',
+                          AsyncMock(return_value={'queue': 'q'})) as declare:
+            await self.handler.handle()
+
+        self.assertTrue(declare.call_args[0][2])
+
+    @async_test
+    async def test_handle_with_old_step_output_name(self):
+        self.handler.body = {'event_types': ['step_output_arrived']}
+        self.handler.protocol.send_response = AsyncMock()
+        self.handler.protocol.close_connection = Mock()
+
+        with patch.object(hole, 'declare_stream',
+                          AsyncMock(return_value={'queue': 'q'})) as declare:
+            await self.handler.handle()
+
+        self.assertTrue(declare.call_args[0][2])
 
 
 class HoleServerTest(TestCase):
