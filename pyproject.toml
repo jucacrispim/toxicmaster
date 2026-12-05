@@ -15,7 +15,7 @@ description = "toxicmaster: My super cool project"
 readme = "README.md"
 
 dependencies = [
-    'toxiccore==0.13.2',
+    'toxiccore==0.13.3',
     'toxiccommon==0.14.0',
     'mongomotor==0.17.3',
     'aiobotocore==2.5.0',

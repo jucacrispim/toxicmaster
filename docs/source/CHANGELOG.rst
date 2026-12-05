@@ -2,6 +2,10 @@ Changelog
 =========
 
 
+* v0.13.1
+
+  - Update toxiccore to 0.13.3
+
 * v0.13.0
 
   - The ``stream`` action no longer keeps the hole connection open. It
