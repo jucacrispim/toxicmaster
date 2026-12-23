@@ -524,12 +524,28 @@ class Build(EmbeddedDocument, LoggerMixin):
 
         :param slave: An :class:`~toxicmaster.slave.Slave` instance.
         """
+        # the build may be cancelled while it is pending in the queue.
+        # the update below writes our whole document, so check first
+        # otherwise we write the old pending status back over the cancel
+        current = await type(self).get(self.uuid)
+        if current.status != type(self).PENDING:
+            self.status = current.status
+            return
+
         self.log(
             'Adding slave {} to build {}'.format(slave.name, self.uuid),
             level='debug')
         self.slave = slave
         await self.update()
         await slave.enqueue_build(self)
+
+        # the build may be cancelled between the update above and the
+        # enqueue, so dequeue it again. otherwise its uuid sits in the
+        # slave queue forever and nobody cancels it
+        current = await type(self).get(self.uuid)
+        if current.status != type(self).PENDING:
+            await slave.dequeue_build(self)
+            self.status = current.status
 
     async def is_ready2run(self):
         """Checks if all trigger conditions are met. If not triggered_by
@@ -1292,6 +1308,9 @@ class BuildManager(LoggerMixin):
                     # we need to reload it here so we can get the
                     # updated status of the build (ie cancelled)
                     build = await type(build).get(build.uuid)
+                    if build.status != type(build).PENDING:
+                        continue
+
                     await self._set_slave(build)
                     if build.status == type(build).PENDING:
                         builds.append(build)

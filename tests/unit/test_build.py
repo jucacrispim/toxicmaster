@@ -384,6 +384,44 @@ class BuildTest(TestCase):
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
     @async_test
+    async def test_set_slave_cancelled_before_enqueue(self):
+        await self._create_test_data()
+        b = self.buildset.builds[0]
+        original = slave.Slave.enqueue_build
+
+        async def enqueue_after_cancel(slave_obj, build_obj):
+            bs = await build.BuildSet.objects.get(id=self.buildset.id)
+            bs.builds[0].status = 'cancelled'
+            await bs.save()
+            return await original(slave_obj, build_obj)
+
+        with mock.patch.object(slave.Slave, 'enqueue_build',
+                               enqueue_after_cancel):
+            await b.set_slave(self.slave)
+
+        await self.slave.reload()
+        self.assertEqual(self.slave.queue_count, 0)
+        self.assertFalse(self.slave.enqueued_builds)
+
+    @async_test
+    async def test_set_slave_already_cancelled(self):
+        await self._create_test_data()
+        b = self.buildset.builds[0]
+        b.status = 'cancelled'
+        await b.update()
+
+        await b.set_slave(self.slave)
+
+        await self.slave.reload()
+        self.assertEqual(self.slave.queue_count, 0)
+        self.assertFalse(self.slave.enqueued_builds)
+        self.assertEqual(b.status, 'cancelled')
+
+    @mock.patch.object(build.notifications, 'publish', mock.AsyncMock(
+        spec=build.notifications.publish))
+    @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
+        spec=build.BuildSet.notify))
+    @async_test
     async def test_is_ready2run_not_triggererd_by(self):
         await self._create_test_data()
         build = self.buildset.builds[0]
@@ -1377,6 +1415,38 @@ class BuildManagerTest(TestCase):
 
         await self.manager._execute_builds()
         self.assertFalse(self.manager._execute_in_parallel.called)
+        await self.slave.reload()
+        self.assertEqual(self.slave.queue_count, 0)
+        self.assertFalse(self.slave.enqueued_builds)
+
+    @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
+        spec=build.BuildSet.notify))
+    @mock.patch.object(
+        events.publisher, 'publish_user_event', mock.AsyncMock())
+    @mock.patch.object(repository.scheduler_action, 'publish',
+                       mock.AsyncMock())
+    @mock.patch.object(build.BuildExecuter, 'execute',
+                       mock.AsyncMock(spec=build.BuildExecuter.execute))
+    @async_test
+    async def test_execute_build_cancelled_during_set_slave(self):
+        await self._create_test_data()
+        self.manager.repository = self.repo
+        self.manager.build_queues.extend([self.buildset])
+
+        async def cancel_during_set_slave(build_obj, slave_obj):
+            bs = await build.BuildSet.objects.get(id=self.buildset.id)
+            bs.builds[0].status = 'cancelled'
+            await bs.save()
+            build_obj.status = 'cancelled'
+
+        with mock.patch.object(build.Build, 'set_slave',
+                               cancel_during_set_slave):
+            await self.manager._execute_builds()
+
+        self.assertFalse(build.BuildExecuter.execute.called)
+        await self.slave.reload()
+        self.assertEqual(self.slave.queue_count, 0)
+        self.assertFalse(self.slave.enqueued_builds)
 
     @mock.patch.object(build.BuildSet, 'notify', mock.AsyncMock(
         spec=build.BuildSet.notify))
