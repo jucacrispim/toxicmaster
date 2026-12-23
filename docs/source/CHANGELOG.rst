@@ -2,6 +2,13 @@ Changelog
 =========
 
 
+* v0.13.2
+
+  - Cancelled builds no longer stay in the slave ``enqueued_builds`` list.
+    When a buildset was cancelled while it was being enqueued in a slave,
+    its uuids stayed in the slave queue and ``queue_count`` never came back
+    to zero.
+
 * v0.13.1
 
   - Update toxiccore to 0.13.3
