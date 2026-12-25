@@ -28,7 +28,7 @@ from mongomotor.fields import (StringField, IntField, BooleanField,
 from toxiccore.exceptions import ToxicClientException, BadJsonData
 from toxiccore.utils import (string2datetime, LoggerMixin)
 from toxiccommon.coordination import Lock
-from .aws import EC2Instance
+from .aws import EC2Instance, EC2ImageInstance
 from .build import BuildStep, Builder
 from .client import get_build_client
 from .document import OwnedDocument
@@ -36,6 +36,8 @@ from .signals import (build_started, build_finished,
                       step_started, step_finished,
                       step_output_arrived, build_preparing)
 from .exceptions import DBError
+
+IMAGE_SERVICE_START_TIMEOUT = 300
 
 
 class Slave(OwnedDocument, LoggerMixin):
@@ -45,8 +47,8 @@ class Slave(OwnedDocument, LoggerMixin):
     the network (using :class:`toxicmaster.client.BuildClient`).
     """
 
-    INSTANCE_TYPES = ('ec2',)
-    INSTANCE_CLS = {'ec2': EC2Instance}
+    INSTANCE_TYPES = ('ec2', 'ec2-image')
+    INSTANCE_CLS = {'ec2': EC2Instance, 'ec2-image': EC2ImageInstance}
     DYNAMIC_HOST = '<DYNAMIC-HOST>'
 
     host = StringField(required=True)
@@ -74,7 +76,10 @@ class Slave(OwnedDocument, LoggerMixin):
     """
 
     instance_type = StringField(choices=INSTANCE_TYPES)
-    """The type of instance used. Currently only 'ec2' is supported.
+    """The type of instance used. Currently 'ec2' and 'ec2-image' are
+    supported. An 'ec2' instance is kept and started/stopped as needed.
+    An 'ec2-image' instance is created from an image and terminated after
+    the build.
     """
 
     instance_confs = DictField()
@@ -235,17 +240,35 @@ class Slave(OwnedDocument, LoggerMixin):
             dec__running_count=1, set__running_repos=self.running_repos)
 
     async def start_instance(self):
-        """Starts an on-demand instance if needed."""
+        """Starts an on-demand instance if needed.
+
+        Returns the instance wrapper that serves the build, or False when
+        the slave is not on demand. For ``ec2-image`` slaves this creates a
+        new instance and the caller owns it.
+        """
 
         if not self.on_demand:
             return False
 
-        is_running = await self.instance.is_running()
+        instance = self.instance
+        if self.instance_type == 'ec2-image':
+            self.log('Creating on-demand instance for {}'.format(self.id),
+                     level='debug')
+            await instance.start()
+            ip = await instance.get_ip()
+            timeout = instance.service_start_timeout or \
+                IMAGE_SERVICE_START_TIMEOUT
+            await self.wait_service_start(timeout=timeout, host=ip)
+            self.log('Instance {} for {} started with ip {}'.format(
+                instance.instance_id, self.id, ip), level='debug')
+            return instance
+
+        is_running = await instance.is_running()
         if not is_running:
             self.log('Starting on-demand instance for {}'.format(self.id),
                      level='debug')
 
-            await self.instance.start()
+            await instance.start()
 
         ip = await self.get_host()
         if ip and self.host == self.DYNAMIC_HOST:
@@ -254,12 +277,30 @@ class Slave(OwnedDocument, LoggerMixin):
         await self.wait_service_start()
         self.log('Instance for {} started with ip {}'.format(self.id, ip),
                  level='debug')
-        return ip
+        return instance
 
-    async def stop_instance(self):
-        """Stops an on-demand instance"""
+    async def stop_instance(self, instance=None):
+        """Stops an on-demand instance.
+
+        With ``instance`` only that instance is terminated. That is the
+        ``ec2-image`` path, the instance is owned by the build that created
+        it. Without ``instance`` the shared ``ec2`` instance is stopped
+        when the slave has nothing queued or running.
+        """
 
         if not self.on_demand:
+            return False
+
+        if instance is not None:
+            self.log('Terminating instance {} for {}'.format(
+                instance.instance_id, self.id), level='debug')
+            await instance.stop()
+            self.log('Instance {} terminated'.format(instance.instance_id),
+                     level='debug')
+            return True
+
+        if self.instance_type == 'ec2-image':
+            # the image instance is terminated by the build that created it
             return False
 
         if self.queue_count or self.running_count:
@@ -280,25 +321,28 @@ class Slave(OwnedDocument, LoggerMixin):
         self.log('Instance for {} stopped'.format(self.id), level='debug')
         return True
 
-    async def get_client(self):
+    async def get_client(self, host=None):
         """ Returns a :class:`~toxicmaster.client.BuildClient` instance
         already connected to the server.
+
+        :param host: The host to connect to. If None use the slave host.
         """
-        host = await self.get_host()
+        if not host:
+            host = await self.get_host()
         connected_client = await get_build_client(
             self, host, self.port, use_ssl=self.use_ssl,
             validate_cert=self.validate_cert)
         return connected_client
 
-    async def healthcheck(self):
+    async def healthcheck(self, host=None):
         """ Check if the build server is up and running
         """
-        with (await self.get_client()) as client:
+        with (await self.get_client(host)) as client:
             alive = await client.healthcheck()
 
         return alive
 
-    async def wait_service_start(self, timeout=10):
+    async def wait_service_start(self, timeout=10, host=None):
         """Waits for the toxicslave service start in the on-demand
         instance.
         """
@@ -307,7 +351,7 @@ class Slave(OwnedDocument, LoggerMixin):
         i = 0
         while i < timeout:
             try:
-                await self.healthcheck()
+                await self.healthcheck(host)
                 return True
             except ToxicClientException:
                 raise
@@ -358,6 +402,7 @@ class Slave(OwnedDocument, LoggerMixin):
         :param envvars: Environment variables to use in the builds.
         """
         repo = await build.repository
+        instance = None
         await self.add_running_repo(repo.id)
         try:
             await self.dequeue_build(build)
@@ -365,13 +410,21 @@ class Slave(OwnedDocument, LoggerMixin):
             await build.update()
             build_preparing.send(str(repo.id), build=build)
             try:
-                await self.start_instance()
+                instance = await self.start_instance()
             except Exception:
                 tb = traceback.format_exc()
                 await self._finish_build_start_exception(build, repo, tb)
                 return False
 
-            with (await self.get_client()) as client:
+            if instance:
+                build.instance_id = instance.instance_id or ''
+                build.image_id = getattr(instance, 'image_id', '') or ''
+                await build.update()
+                host = await instance.get_ip()
+            else:
+                host = None
+
+            with (await self.get_client(host)) as client:
                 try:
                     async for build_info in client.build(
                             build, envvars=envvars,
@@ -384,6 +437,8 @@ class Slave(OwnedDocument, LoggerMixin):
 
         finally:
             await self.rm_running_repo(repo.id)
+            if instance:
+                await self.stop_instance(instance)
 
     async def cancel_build(self, build):
         """Connects to a build server and asks for a build cancelation

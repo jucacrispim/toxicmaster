@@ -110,3 +110,75 @@ class EC2Instance(LoggerMixin):
     async def get_ip(self):
         d = await self.get_description()
         return d.get('PublicIpAddress')
+
+
+class EC2ImageInstance(EC2Instance):
+    """Creates an ec2 instance from an image and terminates it after use."""
+
+    def __init__(self, region, image_id, instance_type=None, key_name=None,
+                 security_group_ids=None, subnet_id=None, user_data=None,
+                 iam_instance_profile=None, service_start_timeout=None,
+                 instance_id=None):
+        super().__init__(instance_id, region)
+        self.image_id = image_id
+        self.instance_type = instance_type
+        self.key_name = key_name
+        self.security_group_ids = security_group_ids
+        self.subnet_id = subnet_id
+        self.user_data = user_data
+        self.iam_instance_profile = iam_instance_profile
+        # not an aws parameter, how long the slave waits for the service
+        self.service_start_timeout = service_start_timeout
+
+    def _get_run_params(self):
+        params = {'ImageId': self.image_id, 'MinCount': 1, 'MaxCount': 1}
+        if self.instance_type:
+            params['InstanceType'] = self.instance_type
+        if self.key_name:
+            params['KeyName'] = self.key_name
+        if self.security_group_ids:
+            params['SecurityGroupIds'] = self.security_group_ids
+        if self.subnet_id:
+            params['SubnetId'] = self.subnet_id
+        if self.user_data:
+            params['UserData'] = self.user_data
+        if self.iam_instance_profile:
+            params['IamInstanceProfile'] = {'Name': self.iam_instance_profile}
+        return params
+
+    async def _wait_for_ip(self, timeout=EC2_TIMEOUT):
+        # the ip is not there right after the instance is running
+        self.log('waiting ip for {}'.format(self.instance_id), level='debug')
+        i = 0
+        while i < timeout:
+            d = await self.get_description()
+            ip = d.get('PublicIpAddress')
+            if ip:
+                return ip
+
+            await asyncio.sleep(1)
+            i += 1
+
+        raise TimeoutError(
+            'EC2ImageInstance timed out waiting for ip in {} seconds'.format(
+                timeout))
+
+    async def create(self):
+        r = await self._run_method('run_instances', **self._get_run_params())
+        self.instance_id = r['Instances'][0]['InstanceId']
+        await self._wait_for_status('running')
+        await self._wait_for_ip()
+
+    async def start(self):
+        if self.instance_id:
+            return
+        await self.create()
+
+    async def terminate(self):
+        async with await self.lock.acquire_write(timeout=EC2_TIMEOUT):
+            await self._run_method(
+                'terminate_instances', InstanceIds=[self.instance_id])
+            await self._wait_for_status('terminated')
+
+    async def stop(self):
+        await self.terminate()

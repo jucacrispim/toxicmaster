@@ -369,6 +369,14 @@ class Build(EmbeddedDocument, LoggerMixin):
     triggered_by = EmbeddedDocumentListField(BuildTrigger)
     """A list of configurations for build triggers"""
 
+    instance_id = StringField()
+    """The id of the instance that executed this build. Empty for builds that
+    did not run in an on-demand instance."""
+
+    image_id = StringField()
+    """The image used to create the instance of this build. Only set for
+    ``ec2-image`` slaves."""
+
     def _get_builder_dict(self):
         builder = self._data.get('builder')
         d = {'id': str(builder.id)}

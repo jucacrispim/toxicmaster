@@ -104,10 +104,20 @@ class SlaveTest(TestCase):
         client = await self.slave.get_client()
         self.assertTrue(client.connect.called)
 
+    @patch.object(slave.Slave, 'get_host', AsyncMock())
+    @patch('toxicmaster.client.BuildClient.connect',
+           AsyncMock(spec='toxicmaster.client.BuildClient.connect'))
+    @async_test
+    async def test_get_client_with_host(self, *a, **kw):
+
+        client = await self.slave.get_client('some-host')
+        self.assertEqual(client.host, 'some-host')
+        self.assertFalse(slave.Slave.get_host.called)
+
     @async_test
     async def test_healthcheck(self):
 
-        async def gc():
+        async def gc(*args, **kwargs):
             client = MagicMock()
 
             async def hc():  # x no pé!
@@ -149,7 +159,7 @@ class SlaveTest(TestCase):
     async def test_list_builders(self):
         await self._create_test_data()
 
-        async def gc():
+        async def gc(*args, **kwargs):
             client = MagicMock()
 
             async def lb(repo_url, vcs_type, branch, named_tree):
@@ -203,7 +213,7 @@ class SlaveTest(TestCase):
         client.__enter__.return_value = client
         bmock = Mock()
 
-        async def gc():
+        async def gc(*args, **kwargs):
 
             async def b(build, envvars=None, unresponsive_timeout=None):
                 bmock()
@@ -223,7 +233,7 @@ class SlaveTest(TestCase):
         client.__enter__.return_value = client
         bmock = Mock()
 
-        async def gc():
+        async def gc(*args, **kwargs):
 
             async def cb(build):
                 bmock()
@@ -249,7 +259,7 @@ class SlaveTest(TestCase):
         client.__enter__.return_value = client
         client.build = MagicMock(side_effect=slave.ToxicClientException)
 
-        async def gc():
+        async def gc(*args, **kwargs):
             return client
 
         self.slave.get_client = gc
@@ -634,7 +644,7 @@ class SlaveTest(TestCase):
         self.slave.instance_confs = {'instance_id': 'some-id',
                                      'region': 'us-east-2'}
         r = await self.slave.start_instance()
-        self.assertEqual(r, '192.168.0.1')
+        self.assertIsInstance(r, slave.EC2Instance)
         self.assertFalse(slave.EC2Instance.start.called)
 
     @patch.object(slave.EC2Instance, 'is_running', AsyncMock(
@@ -699,6 +709,114 @@ class SlaveTest(TestCase):
                                      'region': 'us-east-2'}
         r = await self.slave.stop_instance()
         self.assertTrue(r)
+
+    @patch('toxicmaster.aws.settings')
+    def test_instance_ec2_image(self, *a, **kw):
+        self.slave.instance_type = 'ec2-image'
+        self.slave.instance_confs = {'image_id': 'ami-123',
+                                     'region': 'us-east-2'}
+
+        self.assertIsInstance(self.slave.instance, slave.EC2ImageInstance)
+
+    @patch.object(slave.EC2ImageInstance, 'start', AsyncMock())
+    @patch.object(slave.EC2ImageInstance, 'get_ip', AsyncMock(
+        return_value='192.168.0.1'))
+    @patch.object(slave.Slave, 'wait_service_start', AsyncMock())
+    @patch('toxicmaster.aws.settings')
+    @async_test
+    async def test_start_instance_ec2_image(self, *a, **kw):
+        self.slave.on_demand = True
+        self.slave.host = slave.Slave.DYNAMIC_HOST
+        self.slave.instance_type = 'ec2-image'
+        self.slave.instance_confs = {'image_id': 'ami-123',
+                                     'region': 'us-east-2'}
+        r = await self.slave.start_instance()
+        self.assertIsInstance(r, slave.EC2ImageInstance)
+        self.assertTrue(slave.EC2ImageInstance.start.called)
+        self.assertEqual(
+            slave.Slave.wait_service_start.call_args.kwargs['timeout'],
+            slave.IMAGE_SERVICE_START_TIMEOUT)
+
+    @patch.object(slave.EC2ImageInstance, 'start', AsyncMock())
+    @patch.object(slave.EC2ImageInstance, 'get_ip', AsyncMock(
+        return_value='192.168.0.1'))
+    @patch.object(slave.Slave, 'wait_service_start', AsyncMock())
+    @patch('toxicmaster.aws.settings')
+    @async_test
+    async def test_start_instance_ec2_image_timeout_conf(self, *a, **kw):
+        self.slave.on_demand = True
+        self.slave.instance_type = 'ec2-image'
+        self.slave.instance_confs = {'image_id': 'ami-123',
+                                     'region': 'us-east-2',
+                                     'service_start_timeout': 42}
+        await self.slave.start_instance()
+        self.assertEqual(
+            slave.Slave.wait_service_start.call_args.kwargs['timeout'], 42)
+
+    @patch.object(slave.EC2ImageInstance, 'stop', AsyncMock())
+    @patch('toxicmaster.aws.settings')
+    @async_test
+    async def test_stop_instance_ec2_image(self, *a, **kw):
+        self.slave.on_demand = True
+        self.slave.instance_type = 'ec2-image'
+        self.slave.instance_confs = {'image_id': 'ami-123',
+                                     'region': 'us-east-2'}
+        instance = self.slave.instance
+        r = await self.slave.stop_instance(instance)
+        self.assertTrue(r)
+        self.assertTrue(slave.EC2ImageInstance.stop.called)
+
+    @patch('toxicmaster.aws.settings')
+    @async_test
+    async def test_stop_instance_ec2_image_without_instance(self, *a, **kw):
+        self.slave.on_demand = True
+        self.slave.instance_type = 'ec2-image'
+        self.slave.instance_confs = {'image_id': 'ami-123',
+                                     'region': 'us-east-2'}
+        r = await self.slave.stop_instance()
+        self.assertFalse(r)
+
+    @patch.object(build.BuildSet, 'notify', AsyncMock(
+        spec=build.BuildSet.notify))
+    @patch.object(slave.Slave, '_process_info', AsyncMock(
+        spec=slave.Slave._process_info))
+    @async_test
+    async def test_build_ec2_image_terminates_own_instance(self):
+        await self._create_test_data()
+        instance = slave.EC2ImageInstance.__new__(slave.EC2ImageInstance)
+        instance.instance_id = 'i-123'
+        instance.image_id = 'ami-123'
+        instance.get_ip = AsyncMock(return_value='10.0.0.1')
+        instance.stop = AsyncMock()
+        self.slave.start_instance = AsyncMock(return_value=instance)
+        self.slave.on_demand = True
+        self.slave.instance_type = 'ec2-image'
+        self.slave.instance_confs = {'image_id': 'ami-123',
+                                     'region': 'us-east-2'}
+        # dequeue_build reloads the slave from the database
+        await self.slave.save()
+        client = MagicMock()
+        client.__enter__.return_value = client
+        hosts = []
+
+        async def gc(host=None):
+            hosts.append(host)
+
+            async def b(build, envvars=None, unresponsive_timeout=None):
+                yield {'some': 'info'}
+
+            client.build = b
+            return client
+
+        self.slave.get_client = gc
+
+        await self.slave.build(self.build)
+
+        self.assertEqual(hosts, ['10.0.0.1'])
+        saved = await build.Build.get(self.build.uuid)
+        self.assertEqual(saved.instance_id, 'i-123')
+        self.assertEqual(saved.image_id, 'ami-123')
+        self.assertTrue(instance.stop.called)
 
     @async_test
     async def test_save_dynamic_host(self):
